@@ -1,0 +1,11 @@
+{
+  "name": "safe-test-fork",
+  "version": "1.0.0",
+  "description": "Hardhat fork node for Safe test environment",
+  "scripts": {
+    "node": "hardhat node"
+  },
+  "devDependencies": {
+    "hardhat": "^2.22.0"
+  }
+}

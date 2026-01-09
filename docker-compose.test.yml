@@ -1,0 +1,267 @@
+volumes:
+  nginx-shared-txs:
+  nginx-shared-cfg:
+
+x-healthcheck-db-template: &pghealthcheck
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U postgres"]
+    interval: 30s
+    timeout: 30s
+    retries: 3
+
+x-healthcheck-redis-template: &redishealthcheck
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 30s
+    timeout: 30s
+    retries: 3
+
+x-healthcheck-celery-template: &celeryhealthcheck
+  healthcheck:
+    test: ["CMD", "celery", "inspect", "ping"]
+    interval: 30s
+    timeout: 30s
+    retries: 3
+
+services:
+  # Hardhat forked node
+  hardhat:
+    build:
+      context: ./hardhat
+    environment:
+      - FORK_RPC_URL=${FORK_RPC_URL}
+      - FORK_BLOCK_NUMBER=${FORK_BLOCK_NUMBER}
+      - FORK_CHAIN_ID=${FORK_CHAIN_ID:-11155111}
+    ports:
+      - "8545:8545"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "-X", "POST", "-H", "Content-Type: application/json", "-d", "{\"jsonrpc\":\"2.0\",\"method\":\"net_version\",\"params\":[],\"id\":1}", "http://localhost:8545"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # Common nginx and database
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "${REVERSE_PROXY_PORT:-8000}:8000"
+    volumes:
+      - ./docker/nginx/nginx.test.conf:/etc/nginx/nginx.conf:ro
+      - nginx-shared-txs:/nginx-txs
+      - nginx-shared-cfg:/nginx-cfg
+    depends_on:
+      - txs-web
+      - cfg-web
+      - cgw-web
+      - events-web
+
+  txs-db:
+    image: postgres:14-alpine
+    command: -c 'max_connections=250'
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./data/txs-db:/var/lib/postgresql/data
+    <<: *pghealthcheck
+
+  cfg-db:
+    image: postgres:14-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./data/cfg-db:/var/lib/postgresql/data
+    <<: *pghealthcheck
+
+  events-db:
+    image: postgres:14-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./data/events-db:/var/lib/postgresql/data
+    <<: *pghealthcheck
+
+  cgw-db:
+    image: postgres:14-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./data/cgw-db:/var/lib/postgresql/data
+    <<: *pghealthcheck
+
+  # Safe Transaction Service
+  txs-redis:
+    image: redis:alpine
+    <<: *redishealthcheck
+
+  txs-rabbitmq:
+    image: rabbitmq:alpine
+
+  # Init container to set up fork indexing
+  txs-init:
+    image: safeglobal/safe-transaction-service:${TXS_VERSION}
+    env_file:
+      - container_env_files/txs.test.env
+    environment:
+      - ETHEREUM_NODE_URL=http://hardhat:8545
+      - FORK_BLOCK_NUMBER=${FORK_BLOCK_NUMBER}
+      - DJANGO_SUPERUSER_USERNAME=admin
+      - DJANGO_SUPERUSER_EMAIL=admin@test.local
+      - DJANGO_SUPERUSER_PASSWORD=admin
+    volumes:
+      - ./scripts/setup_fork_indexing.py:/app/safe_transaction_service/history/management/commands/setup_fork_indexing.py:ro
+    depends_on:
+      txs-db:
+        condition: service_healthy
+      hardhat:
+        condition: service_healthy
+    command: >
+      bash -c "
+        python manage.py migrate --noinput &&
+        python manage.py createsuperuser --noinput || true &&
+        python manage.py setup_service &&
+        python manage.py setup_fork_indexing --clear-existing
+      "
+
+  txs-worker-indexer: &txs-worker
+    image: safeglobal/safe-transaction-service:${TXS_VERSION}
+    env_file:
+      - container_env_files/txs.test.env
+    environment:
+      - ETHEREUM_NODE_URL=http://hardhat:8545
+      - WORKER_QUEUES=default,indexing,processing
+    depends_on:
+      txs-init:
+        condition: service_completed_successfully
+      txs-db:
+        condition: service_healthy
+      txs-redis:
+        condition: service_healthy
+      hardhat:
+        condition: service_healthy
+    command: docker/web/celery/worker/run.sh
+    <<: *celeryhealthcheck
+
+  txs-worker-contracts-tokens:
+    <<: *txs-worker
+    environment:
+      - WORKER_QUEUES=contracts,tokens
+      - ETHEREUM_NODE_URL=http://hardhat:8545
+    depends_on:
+      txs-worker-indexer:
+        condition: service_healthy
+
+  txs-worker-notifications-webhooks:
+    <<: *txs-worker
+    environment:
+      - WORKER_QUEUES=notifications,webhooks
+      - ETHEREUM_NODE_URL=http://hardhat:8545
+    depends_on:
+      txs-worker-indexer:
+        condition: service_healthy
+
+  txs-web:
+    image: safeglobal/safe-transaction-service:${TXS_VERSION}
+    env_file:
+      - container_env_files/txs.test.env
+    environment:
+      - ETHEREUM_NODE_URL=http://hardhat:8545
+    depends_on:
+      txs-worker-indexer:
+        condition: service_healthy
+    working_dir: /app
+    volumes:
+      - nginx-shared-txs:/nginx
+    command: docker/web/run_web.sh
+
+  txs-scheduler:
+    <<: *txs-worker
+    depends_on:
+      txs-init:
+        condition: service_completed_successfully
+      txs-db:
+        condition: service_healthy
+      txs-redis:
+        condition: service_healthy
+    command: docker/web/celery/scheduler/run.sh
+
+  # Safe Config Service
+  cfg-init:
+    image: safeglobal/safe-config-service:${CFG_VERSION}
+    entrypoint: []
+    env_file:
+      - container_env_files/cfg.env
+    environment:
+      - FORK_CHAIN_ID=${FORK_CHAIN_ID:-11155111}
+      - TEST_RPC_URL=http://hardhat:8545
+      - TEST_TXS_URL=http://nginx:8000/txs/
+    volumes:
+      - ./scripts/cfg_management:/app/src/chains/management:ro
+      - nginx-shared-cfg:/nginx
+    depends_on:
+      cfg-db:
+        condition: service_healthy
+    command:
+      - bash
+      - -c
+      - |
+        python src/manage.py collectstatic --noinput &&
+        cp -r staticfiles/* /nginx/ &&
+        python src/manage.py migrate --noinput &&
+        python src/manage.py setup_test_chain
+
+  cfg-web:
+    image: safeglobal/safe-config-service:${CFG_VERSION}
+    tty: true
+    volumes:
+      - nginx-shared-cfg:/nginx
+    env_file:
+      - container_env_files/cfg.env
+    depends_on:
+      cfg-init:
+        condition: service_completed_successfully
+      cfg-db:
+        condition: service_healthy
+      cgw-db:
+        condition: service_healthy
+
+  # Safe Client Gateway
+  cgw-redis:
+    image: redis:alpine
+    <<: *redishealthcheck
+
+  cgw-web:
+    image: safeglobal/safe-client-gateway-nest:${CGW_VERSION}
+    env_file:
+      - container_env_files/cgw.env
+    depends_on:
+      cgw-redis:
+        condition: service_healthy
+
+  ui:
+    image: safeglobal/safe-wallet-web:${UI_VERSION}
+    env_file:
+      - container_env_files/ui.env
+    depends_on:
+      - nginx
+    expose:
+      - 8080
+
+  general-rabbitmq:
+    image: rabbitmq:alpine
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 15s
+      timeout: 30s
+      retries: 3
+      start_period: 15s
+
+  events-web:
+    image: safeglobal/safe-events-service:${EVENTS_VERSION}
+    env_file:
+      - container_env_files/events.env
+    depends_on:
+      events-db:
+        condition: service_healthy
+      general-rabbitmq:
+        condition: service_healthy
